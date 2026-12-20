@@ -84,6 +84,24 @@ image::manual-approval-olm.png["Configure manual approval in OLM"]
 
 ===== Using the CLI
 
+OLM installs an Operator only into a namespace that has an OperatorGroup.
+If the target namespace does not have one yet, create an OperatorGroup that targets the namespace itself:
+
+[source,yaml]
+----
+apiVersion: operators.coreos.com/v1
+kind: OperatorGroup
+metadata:
+  name: keycloak-operator-group
+  namespace: <target-namespace>
+spec:
+  targetNamespaces:
+    - <target-namespace>
+----
+
+Without an OperatorGroup, OLM does not report an error.
+The Subscription stays without a state and no install plan is created.
+
 For command-line installation, create a Subscription with `installPlanApproval: Manual`:
 
 [source,yaml]
@@ -102,6 +120,186 @@ spec:
 ----
 
 After installation, any upgrade will require manual approval through the OLM interface or via the CLI.
+With `Manual` approval, the initial installation also requires approval.
+See <<olm_approving_upgrades>>.
+
+[[olm_checking_the_installation]]
+==== Checking the Installation
+
+OLM creates the following resources in the namespace of the Subscription:
+
+* An InstallPlan for each version that OLM installs or offers as an upgrade.
+* A ClusterServiceVersion (CSV) for the installed version, which describes the Operator.
+* The Operator Deployment and its ServiceAccount, Roles, and RoleBindings.
+
+OLM also creates cluster-scoped resources: the CRDs of the {project_name} Operator (`keycloaks.k8s.keycloak.org`, `keycloakrealmimports.k8s.keycloak.org`, and the client CRDs), and ClusterRoles and ClusterRoleBindings for the Operator.
+
+To list the OLM resources of the installation, enter the following command:
+
+[source,bash]
+----
+kubectl get subscription,installplan,csv -n <target-namespace>
+----
+
+The state of the Subscription shows whether an upgrade is waiting for approval:
+
+[source,bash]
+----
+kubectl get subscription keycloak-operator -n <target-namespace> -o jsonpath='{.status.state}{"\n"}'
+----
+
+* `UpgradePending` means that an install plan is waiting for approval.
+* `AtLatestKnown` means that no install plan is waiting for approval.
+After an upgrade, the state can stay `AtLatestKnown` for several minutes before OLM creates the install plan for the next version.
+
+The phase of the CSV is `Succeeded` when the Operator is installed and running:
+
+[source,bash]
+----
+kubectl get csv -n <target-namespace>
+----
+
+To see the channels of the Operator and the latest version in each channel, query the PackageManifest in the namespace of the catalog source:
+
+[source,bash]
+----
+kubectl get packagemanifest keycloak-operator -n <catalog-namespace> -o jsonpath='{range .status.channels[*]}{.name}{"\t"}{.currentCSV}{"\n"}{end}'
+----
+
+For more information about these resources, see https://olm.operatorframework.io/docs/concepts/crds/subscription/[Subscription] and https://olm.operatorframework.io/docs/concepts/crds/installplan/[InstallPlan] in the OLM documentation.
+
+[[olm_approving_upgrades]]
+==== Approving Upgrades
+
+With `Manual` approval, OLM creates an install plan for the next version and waits until you approve it.
+
+Before you approve an upgrade, read the release notes and the upgrade guide, and back up the database.
+When you use the default {project_name} image, approving an Operator upgrade also upgrades {project_name}.
+
+To find the install plan that is waiting for approval, read it from the Subscription:
+
+[source,bash]
+----
+kubectl get subscription keycloak-operator -n <target-namespace> -o jsonpath='{.status.installPlanRef.name}{"\n"}'
+----
+
+To see the version that the install plan installs, list the install plans:
+
+[source,bash]
+----
+kubectl get installplan -n <target-namespace>
+----
+
+The `CSV` column shows the version that each install plan installs.
+OLM can create more than one install plan for the same version, and an install plan for a version that is already installed can stay unapproved.
+Approve the install plan that the Subscription references.
+
+To approve the install plan, enter the following command:
+
+[source,bash]
+----
+kubectl patch installplan <install-plan-name> -n <target-namespace> --type merge -p '{"spec":{"approved":true}}'
+----
+
+After the approval, OLM replaces the CSV with the new version, and the Operator updates the {project_name} pods to the matching {project_name} image.
+With a single instance, {project_name} is unavailable until the new pod is ready.
+For the update strategies of the Operator, see <@links.operator id="rolling-updates"/>.
+
+OLM upgrades one version at a time.
+Each approval installs the next version in the upgrade path of the channel, which is not necessarily the latest version.
+After an upgrade, OLM creates the install plan for the following version, which can take several minutes.
+Every approval upgrades {project_name} again.
+
+To check whether the installed version is the latest version in the channel, compare the installed CSV of the Subscription with the latest CSV of the channel that the PackageManifest shows in <<olm_checking_the_installation>>:
+
+[source,bash]
+----
+kubectl get subscription keycloak-operator -n <target-namespace> -o jsonpath='{.status.installedCSV}{"\n"}'
+----
+
+[[olm_configuring_the_operator]]
+==== Configuring the Operator Deployment
+
+OLM creates the Operator Deployment from the CSV, so changes that you make directly to the Deployment are not kept.
+To change the Operator Deployment, set `spec.config` in the Subscription.
+For example, to change the resources of the Operator container:
+
+[source,yaml]
+----
+apiVersion: operators.coreos.com/v1alpha1
+kind: Subscription
+metadata:
+  name: keycloak-operator
+  namespace: <target-namespace>
+spec:
+  ...
+  config:
+    resources:
+      requests:
+        cpu: 100m
+        memory: 450Mi
+      limits:
+        cpu: 700m
+        memory: 450Mi
+----
+
+For the other fields of `spec.config`, such as environment variables, node selectors, and tolerations, see https://github.com/operator-framework/operator-lifecycle-manager/blob/master/doc/design/subscription-config.md[Subscription Config] in the OLM documentation.
+
+[[olm_uninstalling]]
+==== Uninstalling the Operator
+
+Delete the resources in the following order.
+
+Delete the Keycloak CRs that you no longer need:
+
+[source,bash]
+----
+kubectl delete keycloak example-kc -n <target-namespace>
+----
+
+The Operator deletes the resources that it created for the Keycloak CR, such as the StatefulSet, the Services, and the Ingress.
+The Operator does not manage the database, so the database is not deleted.
+
+Delete the Subscription:
+
+[source,bash]
+----
+kubectl delete subscription keycloak-operator -n <target-namespace>
+----
+
+Deleting the Subscription removes the install plans, but the Operator keeps running.
+
+Delete the CSV to remove the Operator:
+
+[source,bash]
+----
+kubectl delete csv -n <target-namespace> -l operators.coreos.com/keycloak-operator.<target-namespace>
+----
+
+OLM deletes the Operator Deployment, its ServiceAccount, and the Roles, ClusterRoles, and bindings of the Operator.
+The CRDs, and the ClusterRoles that OLM created for each CRD, stay in the cluster.
+
+[WARNING]
+====
+Deleting a CRD deletes all custom resources of that type in all namespaces of the cluster.
+Delete the CRDs only when no {project_name} Operator in the cluster uses them, and check that no Keycloak CRs are left:
+
+[source,bash]
+----
+kubectl get keycloaks --all-namespaces
+----
+====
+
+To delete the CRDs, enter the following command:
+
+[source,bash]
+----
+kubectl delete crd keycloaks.k8s.keycloak.org keycloakrealmimports.k8s.keycloak.org keycloakoidcclients.k8s.keycloak.org keycloaksamlclients.k8s.keycloak.org
+----
+
+When you delete the namespace, OLM also removes the OperatorGroup and its ClusterRoles.
+
+For more information, see https://olm.operatorframework.io/docs/tasks/uninstall-operator/[Uninstall your operator] in the OLM documentation.
 
 <@profile.ifCommunity>
 [[installing_with_kubectl]]
@@ -230,6 +428,104 @@ spec:
 ----
 
 Approve the install plan, then verify that the Operator pod is running.
+
+To check, upgrade, configure, and uninstall the Operator, follow the steps in <<olm_checking_the_installation>> and the sections after it, and replace `<target-namespace>` with `<operator-namespace>`.
+The Keycloak CRs can be in any namespace.
+
+[[installing_with_olm_v1]]
+==== Installing with OLM v1
+
+OLM v1 installs Operators with a ClusterExtension resource instead of a Subscription.
+OLM v1 supports only the `AllNamespaces` install mode, so the Operator always watches all namespaces, and the <<cluster_wide_limitations>> apply.
+
+For the general concepts of OLM v1, see https://operator-framework.github.io/operator-controller/[the OLM v1 documentation].
+
+===== Installing the Operator
+
+Create the namespace for the Operator:
+
+[source,bash]
+----
+kubectl create namespace <operator-namespace>
+----
+
+Create a ClusterExtension that pins the Operator to a version:
+
+[source,yaml]
+----
+apiVersion: olm.operatorframework.io/v1
+kind: ClusterExtension
+metadata:
+  name: keycloak-operator
+spec:
+  namespace: <operator-namespace>
+  source:
+    sourceType: Catalog
+    catalog:
+      packageName: keycloak-operator
+      channels:
+        - fast
+      version: "<version>" # <1>
+----
+<1> Without `version`, OLM v1 installs the latest version in the channel and upgrades automatically when a new version is published.
+
+Some versions of OLM v1 require `spec.serviceAccount`, which references a ServiceAccount in the `<operator-namespace>` with the permissions to install the Operator.
+In later versions, this field is deprecated and ignored.
+Check the documentation of your OLM v1 version.
+
+To check the installed version and the status of the installation, enter the following command:
+
+[source,bash]
+----
+kubectl get clusterextension keycloak-operator -o jsonpath='{.status.install.bundle.version}{"\n"}{range .status.conditions[*]}{.type}: {.status} {.message}{"\n"}{end}'
+----
+
+When the installation is complete, the `Installed` condition is `True`.
+OLM v1 creates the Operator Deployment and its ServiceAccount in the `<operator-namespace>`, and the CRDs, ClusterRoles, and ClusterRoleBindings in the cluster.
+OLM v1 does not create Subscriptions, install plans, or CSVs.
+
+By default, the ClusterExtension has no equivalent of the `spec.config` field of a Subscription, so you cannot configure the Operator Deployment through OLM v1.
+Some OLM v1 versions offer this as a feature that is not enabled by default.
+
+===== Upgrading the Operator
+
+OLM v1 has no install plans to approve.
+The `version` field of the ClusterExtension controls the upgrades:
+
+* A single version, such as `"26.8.3"`, pins the Operator to that version.
+To upgrade, change the version.
+* A version range, such as `">=26.8.0 <26.9.0"`, upgrades the Operator automatically to the latest version in the range.
+* Without `version`, the Operator is upgraded automatically to the latest version in the channel.
+
+Before you change the version, read the release notes and the upgrade guide, and back up the database.
+When you use the default {project_name} image, upgrading the Operator also upgrades {project_name}.
+
+By default, OLM v1 only upgrades along the upgrade path of the catalog.
+When the new version is not a direct successor of the installed version, the `Progressing` condition reports that no bundle matches the version, and the Operator stays on the installed version.
+In this case, upgrade through the versions in between, or use a version range.
+
+For more information, see https://operator-framework.github.io/operator-controller/concepts/upgrade-support/[Upgrade support] in the OLM v1 documentation.
+
+===== Uninstalling the Operator
+
+[WARNING]
+====
+Deleting the ClusterExtension deletes the CRDs of the {project_name} Operator.
+Deleting the CRDs deletes all Keycloak CRs in all namespaces of the cluster, together with the resources that belong to them, such as the StatefulSets, the Services, and the Ingresses of {project_name}.
+Before you delete the ClusterExtension, check that no Keycloak CRs are left:
+
+[source,bash]
+----
+kubectl get keycloaks --all-namespaces
+----
+====
+
+To uninstall the Operator, delete the ClusterExtension:
+
+[source,bash]
+----
+kubectl delete clusterextension keycloak-operator
+----
 
 <@profile.ifCommunity>
 ==== Installing with kubectl
